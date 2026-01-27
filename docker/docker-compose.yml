@@ -1,0 +1,142 @@
+services:
+  # ==========================================
+  # Nominatim: 地理编码/逆地理编码服务
+  # 用于将地址转换为坐标 (Geocoding) 或将坐标转换为地址 (Reverse Geocoding)
+  # ==========================================
+  nominatim:
+    image: ${NOMINATIM_IMAGE}
+    container_name: nominatim
+    shm_size: 1gb # 共享内存大小，PostgreSQL 性能关键
+    stdin_open: true
+    tty: true
+    environment:
+      # PBF 文件在容器内的绝对路径
+      PBF_PATH: /nominatim/osm_data/${OSM_PBF_FILENAME}
+      # 数据库连接密码
+      NOMINATIM_PASSWORD: "${NOMINATIM_PASSWORD}"
+      # 设为 true 表示数据导入后不再更新，优化性能
+      FREEZE: "${NOMINATIM_FREEZE}"
+    volumes:
+      # PostgreSQL 数据持久化
+      - ${NOMINATIM_PG_HOST}:/var/lib/postgresql/16/main
+      # 挂载包含 PBF 文件的目录
+      - ${OSM_PBF_DIR_HOST}:/nominatim/osm_data
+    ports:
+      # 映射端口: 外部端口:内部端口
+      - "${NOMINATIM_PORT}:8080"
+    restart: unless-stopped
+    networks:
+      osm:
+
+  # ==========================================
+  # Tile Import: 瓦片数据导入 (一次性任务)
+  # 注意: 仅在需要导入新数据时运行，使用 --profile init 启动
+  # ==========================================
+  tile-import:
+    image: ${TILE_SERVER_IMAGE}
+    profiles: ["init"] # 只有指定 --profile init 时才会启动
+    command: import
+    volumes:
+      # 挂载 PBF 文件到容器内指定位置用于导入
+      - ${OSM_PBF_DIR_HOST}/${OSM_PBF_FILENAME}:/data/region.osm.pbf:ro
+      # 数据导入的目标卷
+      - ${TILE_DATA_HOST}:/data/database/
+    networks:
+      osm:
+
+  # ==========================================
+  # Tile Server: 瓦片服务器
+  # 提供 XYZ 格式的地图瓦片服务
+  # ==========================================
+  tile-server:
+    image: ${TILE_SERVER_IMAGE}
+    container_name: tile-server
+    command: run
+    volumes:
+      # 挂载包含已导入数据的卷
+      - ${TILE_DATA_HOST}:/data/database
+    ports:
+      - "${TILE_SERVER_PORT}:80"
+    restart: unless-stopped
+    networks:
+      osm:
+
+  # ==========================================
+  # Overpass Init: Overpass API 数据初始化 (一次性任务)
+  # 用于从 PBF 文件初始化 Overpass 数据库
+  # ==========================================
+  overpass-init:
+    image: ${OVERPASS_IMAGE}
+    container_name: overpass-api-init
+    profiles: ["init"] # 只有指定 --profile init 时才会启动
+    environment:
+      OVERPASS_MODE: init
+      # 告诉初始化脚本 PBF 文件的位置
+      OVERPASS_PLANET_URL: file:///db/${OSM_PBF_FILENAME}
+      # 预处理命令: 转换和准备数据格式
+      OVERPASS_PLANET_PREPROCESS: "mv /db/planet.osm.bz2 /db/planet.osm.pbf && osmium cat -o /db/planet.osm.bz2 /db/planet.osm.pbf && rm /db/planet.osm.pbf"
+    volumes:
+      # 数据库持久化目录
+      - ${OVERPASS_DB_HOST}:/db
+      # 挂载 PBF 源文件
+      - ${OSM_PBF_DIR_HOST}/${OSM_PBF_FILENAME}:/db/${OSM_PBF_FILENAME}:ro
+    networks:
+      osm:
+
+  # ==========================================
+  # Overpass API: OSM 查询 API
+  # 提供强大的 OpenStreetMap 数据查询功能 (Overpass QL)
+  # ==========================================
+  overpass-api:
+    image: ${OVERPASS_IMAGE}
+    container_name: overpass-api
+    environment:
+      OVERPASS_MODE: run
+    volumes:
+      # 挂载已初始化的数据库目录
+      - ${OVERPASS_DB_HOST}:/db
+    ports:
+      - "${OVERPASS_PORT}:80"
+    restart: unless-stopped
+    networks:
+      osm:
+
+  # ==========================================
+  # Nginx: 前端静态资源 + 统一反向代理入口
+  # - /            : Vue 前端
+  # - /api/*        : 反代 Nominatim/Overpass（apikey 校验）
+  # - /tiles/*      : 反代 Tile Server（限流）
+  # ==========================================
+  nginx:
+    image: nginx:1.19.0-alpine
+    container_name: osm-nginx
+    environment:
+      OSM_API_KEY: "${OSM_API_KEY}"
+      CORS_ALLOW_ORIGINS: "${CORS_ALLOW_ORIGINS}"
+      TILE_RATE: "${TILE_RATE}"
+      TILE_BURST: "${TILE_BURST}"
+      TILE_ATTRIBUTION_TEXT: "${TILE_ATTRIBUTION_TEXT}"
+      NOMINATIM_ATTRIBUTION_TEXT: "${NOMINATIM_ATTRIBUTION_TEXT}"
+      OVERPASS_ATTRIBUTION_TEXT: "${OVERPASS_ATTRIBUTION_TEXT}"
+      NOMINATIM_LICENCE_TEXT: "${NOMINATIM_LICENCE_TEXT}"
+      OVERPASS_GENERATOR_TEXT: "${OVERPASS_GENERATOR_TEXT}"
+      TILE_LICENCE_TEXT: "${TILE_LICENCE_TEXT}"
+      TILE_GENERATOR_TEXT: "${TILE_GENERATOR_TEXT}"
+    volumes:
+      - ./nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./nginx/docker-entrypoint.sh:/docker-entrypoint.sh:ro
+      - ../frontend/dist:/usr/share/nginx/html:ro
+    entrypoint: ["sh", "/docker-entrypoint.sh"]
+    ports:
+      - "${NGINX_PORT}:80"
+    restart: unless-stopped
+    depends_on:
+      - nominatim
+      - tile-server
+      - overpass-api
+    networks:
+      osm:
+
+networks:
+  osm:
+    driver: bridge
